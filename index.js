@@ -1,149 +1,108 @@
-// Działająca wersja skryptu - liczy kazda zmianę w liczbie zleceń
-
-
-
-// require('dotenv').config();
-// const puppeteer = require('puppeteer');
-// const axios = require('axios');
-
-// let previousJobCount = 0;
-
-// async function notifyTelegram(message) {
-//    const url = `https://api.telegram.org/bot${process.env.TELEGRAM_TOKEN}/sendMessage`;
-//    await axios.post(url, {
-//       chat_id: process.env.TELEGRAM_CHAT_ID,
-//       text: message
-//    });
-// }
-
-// (async () => {
-//    const browser = await puppeteer.launch({
-//       headless: "new",
-//       args: ['--no-sandbox', '--disable-setuid-sandbox']
-//    });
-
-//    const page = await browser.newPage();
-
-//    try {
-//       await page.goto('https://bws.onsinch.com/', { waitUntil: 'networkidle2', timeout: 60000 });
-
-//       await page.type('input[type="email"]', process.env.LOGIN);
-//       await page.type('input[type="password"]', process.env.PASSWORD);
-
-//       await Promise.all([
-//          page.click('input[type="submit"]'),
-//          page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 60000 })
-//       ]);
-
-//       await page.goto('https://bws.onsinch.com/react/position', { waitUntil: 'networkidle2', timeout: 60000 });
-
-//       // Teraz pętla, która NIE ZAMYKA przeglądarki
-//       setInterval(async () => {
-//          try {
-//             await page.reload({ waitUntil: 'networkidle2', timeout: 60000 });
-
-//             // Poczekaj aż pojawi się co najmniej jeden wiersz zlecenia
-//             await page.waitForSelector('tr.MuiTableRow-root.MuiTableRow-hover', { timeout: 10000 });
-
-//             const jobs = await page.$$('tr.MuiTableRow-root.MuiTableRow-hover');
-//             const jobCount = jobs.length;
-
-//             if (jobCount > previousJobCount) {
-//                await notifyTelegram(`📢 NOWE ZLECENIA! Było: ${previousJobCount}, jest: ${jobCount}`);
-//             }
-
-//             previousJobCount = jobCount;
-//          } catch (err) {
-//             console.error('Błąd podczas odświeżania lub sprawdzania:', err.message);
-//          }
-//       }, 5000);
-
-
-//    } catch (err) {
-//       console.error('Błąd logowania lub startu:', err.message);
-//       // W tym miejscu można próbować restartować cały proces, ale to opcjonalne
-//    }
-// })();
-
-
-
-
 require('dotenv').config();
 const puppeteer = require('puppeteer');
 const axios = require('axios');
 
-let previousJobCount = 0;
-let page, browser;
+const LOGIN_URL = 'https://bws.onsinch.com/';
+const JOBS_URL = 'https://bws.onsinch.com/react/position';
 
-async function notifyTelegram(message) {
-   const url = `https://api.telegram.org/bot${process.env.TELEGRAM_TOKEN}/sendMessage`;
-   await axios.post(url, {
+let browser, page;
+let previousJobCount = 0; // start od 0 -> pierwsze powiadomienie to test
+let seenRows = new Set(); // zlecenia widziane wcześniej
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function notifyTelegram(text) {
+   await axios.post(`https://api.telegram.org/bot${process.env.TELEGRAM_TOKEN}/sendMessage`, {
       chat_id: process.env.TELEGRAM_CHAT_ID,
-      text: message
+      text
    });
 }
 
-async function loginAndStartBrowser() {
-   browser = await puppeteer.launch({
-      headless: "new",
-      args: ['--no-sandbox', '--disable-setuid-sandbox'] // potrzebne na Railway
-   });
+// Klika przycisk po tekście (nie zależy od klas ani typu inputa)
+const clickButton = (text) =>
+   page.evaluate((t) => {
+      const el = [...document.querySelectorAll('button, input[type="submit"]')]
+         .find((b) => (b.innerText || b.value || '').trim() === t);
+      if (el) el.click();
+      return !!el;
+   }, text);
 
-   page = await browser.newPage();
+async function login() {
+   await page.goto(LOGIN_URL, { waitUntil: 'networkidle2' });
+   await clickButton('OK'); // baner, jeśli jest
 
-   await page.goto('https://bws.onsinch.com/', { waitUntil: 'networkidle2' });
-
-   await page.type('input[type="email"]', process.env.LOGIN);
+   await page.type('input[type="email"], input[type="text"]', process.env.LOGIN);
    await page.type('input[type="password"]', process.env.PASSWORD);
 
-   await Promise.all([
-      page.click('input[type="submit"]'),
-      page.waitForNavigation({ waitUntil: 'networkidle2' })
-   ]);
+   if (!(await clickButton('Zaloguj się'))) await page.keyboard.press('Enter');
 
-   await page.goto('https://bws.onsinch.com/react/position', { waitUntil: 'networkidle2' });
+   // czekamy, aż formularz zniknie (działa z przeładowaniem i bez)
+   await page.waitForFunction(() => !document.querySelector('input[type="password"]'), { timeout: 30000 });
 
-   console.log("✅ Zalogowano i gotowe do monitorowania...");
+   await page.goto(JOBS_URL, { waitUntil: 'networkidle2' });
+   console.log('✅ Zalogowano');
 }
 
-async function checkJobs() {
-   try {
-      await page.reload({ waitUntil: 'networkidle2', timeout: 60000 });
+// Zwraca liczbę zleceń oraz każde zlecenie jako tekst "Kolumna: wartość" (jedna linia na pole)
+async function getJobs() {
+   await page.reload({ waitUntil: 'networkidle2' });
 
-      // Czekamy na pojawienie się paginacji
-      await page.waitForSelector('p.MuiTypography-body2.MuiTablePagination-caption', { timeout: 10000 });
+   // sesja wygasła -> zaloguj ponownie
+   if (await page.$('input[type="password"]')) await login();
 
-      const countText = await page.$$eval(
-         'p.MuiTypography-body2.MuiTablePagination-caption',
-         els => els.map(el => el.innerText)
-      );
+   // tekst paginacji, np. "1-10 z 25"
+   await page.waitForFunction(() => /(z|of)\s+\d+/.test(document.body.innerText), { timeout: 15000 });
 
-      const targetText = countText.find(text => /z\s+\d+/.test(text));
-      if (!targetText) throw new Error("Nie znaleziono tekstu z liczbą zleceń");
+   return page.evaluate(() => {
+      const count = parseInt(document.body.innerText.match(/(?:z|of)\s+(\d+)/)[1], 10);
+      const heads = [...document.querySelectorAll('thead th')].map((th) => th.innerText.trim());
 
-      const match = targetText.match(/z\s+(\d+)/);
-      const jobCount = match ? parseInt(match[1]) : 0;
+      const rows = [];
+      for (const tr of document.querySelectorAll('tbody tr')) {
+         const values = [...tr.querySelectorAll('td')].map((td) => td.innerText.replace(/\s+/g, ' ').trim());
 
-      if (jobCount > previousJobCount) {
-         await notifyTelegram(`📢 NOWE ZLECENIA! Było: ${previousJobCount}, jest: ${jobCount}`);
+         // 1) pomijamy wiersze pomocnicze: nagłówki dni ("pon. 21.12"), wiersze "Click" (mało wypełnionych komórek)
+         if (values.filter(Boolean).length < 3) continue;
+
+         // 2) bierzemy tylko potrzebne kolumny po nazwie nagłówka
+         const date = values[heads.indexOf('Data')];
+         const time = values[heads.indexOf('Czas')];
+         const title = values[0];
+
+         // linia 1: 📅 data 🕒 godziny, linia 2: tytuł
+         const line1 = [date && `${date}`, time && `| ${time}`].filter(Boolean).join(' ');
+         rows.push([line1, title].filter(Boolean).join('\n'));
       }
 
-      previousJobCount = jobCount;
-
-   } catch (error) {
-      console.error("❌ Błąd podczas sprawdzania:", error.message);
-   }
+      return { count, rows };
+   });
 }
 
-
 (async () => {
-   await loginAndStartBrowser();
-   setInterval(checkJobs, 10000);
+   while (true) {
+      try {
+         if (!browser) {
+            browser = await puppeteer.launch({ headless: 'new', args: ['--no-sandbox', '--disable-setuid-sandbox'] });
+            page = await browser.newPage();
+            await login();
+         }
+
+         const { count, rows } = await getJobs();
+         console.log('Liczba zleceń:', count);
+
+         if (count > previousJobCount) {
+            const fresh = rows.filter((r) => !seenRows.has(r)).slice(0, 10);
+            const list = fresh.join('\n\n');
+            await notifyTelegram(`${previousJobCount} => ${count}` +`\n\n`+ (list ? `\n\n${list}` : ''));
+         }
+         previousJobCount = count;
+         seenRows = new Set(rows);
+
+      } catch (err) {
+         console.error('❌', err.message);
+         await browser?.close().catch(() => {});
+         browser = null; // następny obieg uruchomi wszystko od nowa
+      }
+      await sleep(10000);
+   }
 })();
-
-
-
-
-
-
-
